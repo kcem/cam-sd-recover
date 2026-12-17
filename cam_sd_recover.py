@@ -40,7 +40,7 @@ import math
 import os
 import struct
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 # -----------------------------------------------------------------------------
 # FAT32 geometry (auto-detected from the image; no hardcoded offsets)
@@ -81,54 +81,55 @@ class Fat32:
         return self.data_off + (c - 2) * self.cluster_size
 
 
+def parse_bpb(image: str, off: int, bpb: bytes) -> Fat32 | None:
+    """Parse a FAT32 boot sector read from byte offset `off`; None if it isn't one."""
+    if len(bpb) < 90:
+        return None
+    bps = struct.unpack("<H", bpb[11:13])[0]
+    spc = bpb[13]
+    if bps not in (512, 1024, 2048, 4096) or spc == 0 or spc & (spc - 1):
+        return None
+    # FAT32 signature "FAT32   " is at offset 82 in the BPB
+    if bpb[82:87] != b"FAT32":
+        return None
+    rsvd = struct.unpack("<H", bpb[14:16])[0]
+    nfats = bpb[16]
+    spf = struct.unpack("<I", bpb[36:40])[0]
+    root = struct.unpack("<I", bpb[44:48])[0]
+    totsec = struct.unpack("<I", bpb[32:36])[0] or struct.unpack("<H", bpb[19:21])[0]
+    if spf == 0 or nfats == 0 or rsvd == 0 or root < 2:
+        return None
+    fs = Fat32(image, off, bps, spc, rsvd, nfats, spf, root, totsec)
+    if fs.last_cluster < 2:
+        return None
+    return fs
+
+
 def find_fat32(image: str) -> Fat32:
     """Locate the FAT32 boot sector. Try the MBR partition table first, then a
     bare 'superfloppy' boot sector at offset 0, then scan the first few MiB."""
-    size = os.path.getsize(image)
     with open(image, "rb") as f:
         head = f.read(8 * 1024 * 1024)
 
-    def parse_bpb(off: int):
-        bpb = head[off:off + 90]
-        if len(bpb) < 90:
-            return None
-        bps = struct.unpack("<H", bpb[11:13])[0]
-        spc = bpb[13]
-        if bps not in (512, 1024, 2048, 4096) or spc == 0:
-            return None
-        # FAT32 signature "FAT32   " is at offset 82 in the BPB
-        if bpb[82:87] != b"FAT32":
-            return None
-        rsvd = struct.unpack("<H", bpb[14:16])[0]
-        nfats = bpb[16]
-        spf = struct.unpack("<I", bpb[36:40])[0]
-        root = struct.unpack("<I", bpb[44:48])[0]
-        totsec = struct.unpack("<I", bpb[32:36])[0]
-        if spf == 0 or nfats == 0:
-            return None
-        return Fat32(image, off, bps, spc, rsvd, nfats, spf, root, totsec)
-
-    # 1) MBR partition entries (offsets 446, 462, 478, 494), LBA start * 512
-    if head[510:512] == b"\x55\xAA":
-        for i in range(4):
-            ent = head[446 + i * 16: 446 + i * 16 + 16]
-            ptype = ent[4]
-            lba = struct.unpack("<I", ent[8:12])[0]
-            if lba == 0:
-                continue
-            cand = parse_bpb(lba * 512)
-            if cand:
-                return cand
-    # 2) superfloppy / explicit boot sector at 0
-    cand = parse_bpb(0)
-    if cand:
-        return cand
-    # 3) brute scan on sector boundaries in first 8 MiB
-    for off in range(0, min(len(head), 8 * 1024 * 1024), 512):
-        cand = parse_bpb(off)
+        # 1) MBR partition entries (offsets 446, 462, 478, 494), LBA start * 512.
+        #    Read the boot sector from the file: a partition may start past `head`.
+        if head[510:512] == b"\x55\xAA":
+            for i in range(4):
+                ent = head[446 + i * 16: 446 + i * 16 + 16]
+                lba = struct.unpack("<I", ent[8:12])[0]
+                if lba == 0:
+                    continue
+                f.seek(lba * 512)
+                cand = parse_bpb(image, lba * 512, f.read(90))
+                if cand:
+                    return cand
+    # 2) superfloppy / explicit boot sector at 0, then
+    # 3) brute scan on sector boundaries in the first 8 MiB
+    for off in range(0, len(head), 512):
+        cand = parse_bpb(image, off, head[off:off + 90])
         if cand:
             return cand
-    raise SystemExit("No FAT32 volume found in image. Is this a Reolink SD image?")
+    raise SystemExit("No FAT32 volume found in the image.")
 
 
 # -----------------------------------------------------------------------------
@@ -143,22 +144,45 @@ class DirEntry:
     is_dir: bool
     mtime_utc: int     # epoch seconds (FAT time is stored as the camera's UTC)
     dir_cluster: int = -1  # cluster that held this entry (set during scan)
+    has_lfn: bool = False  # name comes from a complete, checksummed long name
+
+
+def _lfn_checksum(short11: bytes) -> int:
+    s = 0
+    for b in short11:
+        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+    return s
 
 
 def _parse_dir_bytes(raw: bytes) -> list[DirEntry]:
+    """Parse 32-byte directory entries. A long name is used only when its chunks
+    are complete (first chunk flagged 0x40, ordinals counting down to 1) and their
+    checksum matches the 8.3 entry; otherwise the 8.3 name is used. This matters
+    for a directory's continuation cluster, which can begin mid-long-name."""
     out: list[DirEntry] = []
-    lfn = ""
+    lfn, lfn_next, lfn_sum = "", -1, None
     for i in range(0, len(raw), 32):
         e = raw[i:i + 32]
         if len(e) < 32 or e[0] == 0:
             break
         if e[0] == 0xE5:
-            lfn = ""
+            lfn, lfn_next, lfn_sum = "", -1, None
             continue
         attr = e[11]
         if attr == 0x0F:  # long-file-name chunk
-            chars = e[1:11] + e[14:26] + e[28:32]
-            lfn = chars.decode("utf-16-le", "replace").split("\x00")[0] + lfn
+            seq, chk = e[0], e[13]
+            chunk = (e[1:11] + e[14:26] + e[28:32]).decode("utf-16-le", "replace").split("\x00")[0]
+            if seq & 0x40 and 1 <= (seq & 0x1F) <= 20:
+                lfn, lfn_next, lfn_sum = chunk, (seq & 0x1F) - 1, chk
+            elif lfn_sum is not None and chk == lfn_sum and (seq & 0x1F) == lfn_next > 0:
+                lfn, lfn_next = chunk + lfn, lfn_next - 1
+            else:
+                lfn, lfn_next, lfn_sum = "", -1, None
+            continue
+        long_ok = bool(lfn) and lfn_next == 0 and lfn_sum == _lfn_checksum(e[0:11])
+        lfn_full = lfn if long_ok else ""
+        lfn, lfn_next, lfn_sum = "", -1, None
+        if attr & 0x08:  # volume label
             continue
         name = e[0:8].decode("latin1", "replace").rstrip()
         ext = e[8:11].decode("latin1", "replace").rstrip()
@@ -179,17 +203,27 @@ def _parse_dir_bytes(raw: bytes) -> list[DirEntry]:
             epoch = calendar.timegm((yr, mo, dy, hh, mm, ss, 0, 0, 0))
         except Exception:
             epoch = 0
-        out.append(DirEntry(lfn or short, clus, sz, bool(attr & 0x10), epoch))
-        lfn = ""
+        out.append(DirEntry(lfn_full or short, clus, sz, bool(attr & 0x10), epoch,
+                            has_lfn=bool(lfn_full)))
     return out
 
 
 def is_dir_cluster(buf: bytes) -> bool:
-    """A FAT subdirectory cluster begins with '.' and '..' entries."""
+    """A FAT subdirectory's FIRST cluster begins with '.' and '..' entries."""
     if len(buf) < 64:
         return False
     return (buf[0:11] == b".          " and buf[11] == 0x10 and
             buf[32:43] == b"..         " and buf[43] == 0x10)
+
+
+def is_dir_continuation(buf: bytes) -> bool:
+    """A directory's LATER cluster has no '.'/'..'; with long names it begins
+    with a well-formed long-name entry (attr 0x0F, type 0, cluster field 0)."""
+    if len(buf) < 32:
+        return False
+    seq = buf[0]
+    return (buf[11] == 0x0F and buf[12] == 0 and buf[26:28] == b"\0\0"
+            and 1 <= (seq & 0x1F) <= 20 and not (seq & 0xA0))
 
 
 # -----------------------------------------------------------------------------
@@ -213,7 +247,8 @@ def _find_box(data: bytes, path: list[bytes]):
             if sz < 8:
                 break
             if t == want:
-                found = (p + hlen, p + sz)
+                # clamp: a box may claim more bytes than the buffer holds
+                found = (p + hlen, min(p + sz, end))
                 break
             p += sz
         if not found:
@@ -222,15 +257,26 @@ def _find_box(data: bytes, path: list[bytes]):
     return pos, end
 
 
+CODECS = {b"hvc1": "hevc", b"hev1": "hevc", b"avc1": "h264", b"avc3": "h264"}
+
+
 def video_sample_map(data: bytes):
-    """Return [(file_offset, sample_size), ...] for the first visual track,
-    computed from stsc + stsz + stco/co64."""
+    """Return (codec, [(file_offset, sample_size), ...]) for the first HEVC or
+    H.264 track, computed from stsd + stsc + stsz + stco/co64; None if the moov
+    is missing, truncated or inconsistent (the image is untrusted input)."""
+    try:
+        return _video_sample_map(data)
+    except (struct.error, IndexError, ValueError):
+        return None
+
+
+def _video_sample_map(data: bytes):
     mv = _find_box(data, [b"moov"])
     if not mv:
         return None
     moov_s, moov_e = mv
     p = moov_s
-    stbl = None
+    stbl = codec = None
     while p + 8 <= moov_e:
         sz = struct.unpack(">I", data[p:p + 4])[0]
         t = data[p + 4:p + 8]
@@ -239,9 +285,12 @@ def video_sample_map(data: bytes):
         if t == b"trak":
             sb = _find_box(data[p + 8:p + sz], [b"mdia", b"minf", b"stbl"])
             if sb:
-                chunk = data[p + 8 + sb[0]: p + 8 + sb[1]]
-                if b"hvc1" in chunk or b"hev1" in chunk or b"avc1" in chunk:
-                    stbl = data[p + 8 + sb[0]: p + 8 + sb[1]]
+                cand = data[p + 8 + sb[0]: p + 8 + sb[1]]
+                sd = _find_box(cand, [b"stsd"])
+                # stsd: version/flags(4), entry_count(4), then size(4) + format(4)
+                fmt = cand[sd[0] + 12:sd[0] + 16] if sd else b""
+                if fmt in CODECS:
+                    stbl, codec = cand, CODECS[fmt]
                     break
         p += sz
     if stbl is None:
@@ -257,27 +306,36 @@ def video_sample_map(data: bytes):
     ssize = struct.unpack(">I", stsz[4:8])[0]
     scount = struct.unpack(">I", stsz[8:12])[0]
     if ssize != 0:
+        if scount > len(data):  # cannot have more samples than bytes of moov
+            return None
         sizes = [ssize] * scount
     else:
+        if 12 + 4 * scount > len(stsz):
+            return None
         sizes = list(struct.unpack(">%dI" % scount, stsz[12:12 + 4 * scount]))
     if stco:
         n = struct.unpack(">I", stco[4:8])[0]
+        if 8 + 4 * n > len(stco):
+            return None
         chunks = list(struct.unpack(">%dI" % n, stco[8:8 + 4 * n]))
     else:
         n = struct.unpack(">I", co64[4:8])[0]
+        if 8 + 8 * n > len(co64):
+            return None
         chunks = list(struct.unpack(">%dQ" % n, co64[8:8 + 8 * n]))
     nsc = struct.unpack(">I", stsc[4:8])[0]
+    if nsc == 0 or 8 + 12 * nsc > len(stsc):
+        return None
     entries = [struct.unpack(">III", stsc[8 + i * 12: 8 + i * 12 + 12]) for i in range(nsc)]
 
     samp = []
-    si = 0
+    si = ei = 0
     for ci, chunk_off in enumerate(chunks):
         chunk_num = ci + 1
-        spc = 1
-        for k in range(len(entries)):
-            if entries[k][0] <= chunk_num and (k + 1 == len(entries) or entries[k + 1][0] > chunk_num):
-                spc = entries[k][1]
-                break
+        # stsc runs are sorted by first_chunk: advance to the run covering this chunk
+        while ei + 1 < len(entries) and entries[ei + 1][0] <= chunk_num:
+            ei += 1
+        spc = entries[ei][1] if entries[ei][0] <= chunk_num else 1
         off = chunk_off
         for _ in range(spc):
             if si >= len(sizes):
@@ -285,7 +343,7 @@ def video_sample_map(data: bytes):
             samp.append((off, sizes[si]))
             off += sizes[si]
             si += 1
-    return samp
+    return (codec, samp) if samp else None
 
 
 # -----------------------------------------------------------------------------
@@ -333,8 +391,12 @@ def _score(samples, codec, data, logical_start, cluster_size, file_size=None,
 SKIP_PENALTY = -0.5  # mild: skipping a cluster past the prefix costs a little
 
 
+_M, _S, _SKIP = 1, 2, 3  # back-pointer codes
+
+
 def walk(fs: Fat32, f, m_start, n_main, n_sub, main_samples, sub_samples,
-         main_size=None, sub_size=None, max_skip=0):
+         main_size=None, sub_size=None, max_skip=0,
+         main_codec="hevc", sub_codec="h264"):
     """Assign clusters starting at m_start to main / sub / (skip).
 
     With max_skip=0 this is the verified contiguous walk over exactly
@@ -344,7 +406,11 @@ def walk(fs: Fat32, f, m_start, n_main, n_sub, main_samples, sub_samples,
     formats interleaved into the region. It still places exactly n_main main and
     n_sub sub clusters. Skips are chosen by positional evidence (a misplaced
     cluster shifts later sample offsets into NAL failures), not by content.
-    Returns (main_clusters, sub_clusters) or (None, None)."""
+    Returns (main_clusters, sub_clusters, truncated), or (None, None, False).
+
+    Memory: only two score rows are kept; back-pointers are one byte per state
+    (the predecessor follows from the move), so a 3-minute 4K pair costs
+    megabytes, not gigabytes."""
     cs = fs.cluster_size
     need = n_main + n_sub
     span = need + max_skip
@@ -372,52 +438,74 @@ def walk(fs: Fat32, f, m_start, n_main, n_sub, main_samples, sub_samples,
     sub_offsets = [o for o, _ in sub_samples]
     NEG = -1e18
     K = max_skip
+    W = K + 1
     pre_m, pre_s = min(4, n_main), min(4, n_sub)
-    # state: dp[i][m][k] after i clusters, m main placed, k skips used.
-    # s placed = i - m - k.
-    dp = [[[NEG] * (K + 1) for _ in range(n_main + 1)] for _ in range(span + 1)]
-    bk = [[[None] * (K + 1) for _ in range(n_main + 1)] for _ in range(span + 1)]
-    dp[0][0][0] = 0.0
+    # state (m, k) after i clusters: m main placed, k skips used, s = i - m - k
+    # sub placed. Row i is a flat list indexed m * W + k.
+    cur_row = [NEG] * ((n_main + 1) * W)
+    cur_row[0] = 0.0
+    bk: list[bytearray] = []        # bk[i] holds the move INTO row i + 1
+    end_rows: dict[int, list] = {}  # rows an accepted end state may lie in
     for i in range(span):
-        for m in range(n_main + 1):
-            for k in range(K + 1):
-                cur = dp[i][m][k]
+        nxt = [NEG] * ((n_main + 1) * W)
+        back = bytearray((n_main + 1) * W)
+        data = clusters[i]
+        m_score: dict[int, float] = {}  # score depends only on (i, m) ...
+        s_score: dict[int, float] = {}  # ... or (i, s): compute once per row
+        forced = None
+        if i < pre_m:
+            forced = "M"
+        elif i < pre_m + pre_s:
+            forced = "S"
+        # only m in [i - n_sub - K, i] can be reachable
+        for m in range(max(0, i - n_sub - K), min(i, n_main) + 1):
+            base = m * W
+            for k in range(W):
+                cur = cur_row[base + k]
                 if cur == NEG:
                     continue
                 s_count = i - m - k
                 if s_count < 0 or s_count > n_sub:
                     continue
-                forced = None
-                if i < pre_m:
-                    forced = "M"
-                elif i < pre_m + pre_s:
-                    forced = "S"
                 # SKIP (not within the forced prefix)
                 if forced is None and k < K:
                     v = cur + SKIP_PENALTY
-                    if v > dp[i + 1][m][k + 1]:
-                        dp[i + 1][m][k + 1] = v
-                        bk[i + 1][m][k + 1] = (m, k, "skip")
+                    if v > nxt[base + k + 1]:
+                        nxt[base + k + 1] = v
+                        back[base + k + 1] = _SKIP
                 if forced in (None, "M") and m < n_main:
-                    v = cur + _score(main_samples, "hevc", clusters[i], m * cs, cs, main_size, main_offsets)
-                    if v > dp[i + 1][m + 1][k]:
-                        dp[i + 1][m + 1][k] = v
-                        bk[i + 1][m + 1][k] = (m, k, "M")
+                    sc = m_score.get(m)
+                    if sc is None:
+                        sc = m_score[m] = _score(main_samples, main_codec, data, m * cs, cs,
+                                                 main_size, main_offsets)
+                    v = cur + sc
+                    if v > nxt[base + W + k]:
+                        nxt[base + W + k] = v
+                        back[base + W + k] = _M
                 if forced in (None, "S") and s_count < n_sub:
-                    v = cur + _score(sub_samples, "h264", clusters[i], s_count * cs, cs, sub_size, sub_offsets)
-                    if v > dp[i + 1][m][k]:
-                        dp[i + 1][m][k] = v
-                        bk[i + 1][m][k] = (m, k, "S")
+                    sc = s_score.get(s_count)
+                    if sc is None:
+                        sc = s_score[s_count] = _score(sub_samples, sub_codec, data, s_count * cs, cs,
+                                                       sub_size, sub_offsets)
+                    v = cur + sc
+                    if v > nxt[base + k]:
+                        nxt[base + k] = v
+                        back[base + k] = _S
+        bk.append(back)
+        cur_row = nxt
+        if (not truncated and need <= i + 1 <= need + K) or (truncated and i + 1 == span):
+            end_rows[i + 1] = nxt
     if not truncated:
-        # best end state: m==n_main, s==n_sub, any k; earliest i, then best score
+        # best end state: m==n_main, s==n_sub, any k; best score, earliest i on ties
         best = None
         for k in range(K + 1):
             i = need + k
             if i > span:
                 break
-            if dp[i][n_main][k] != NEG:
-                if best is None or dp[i][n_main][k] > best[0]:
-                    best = (dp[i][n_main][k], i, k)
+            v = end_rows[i][n_main * W + k]
+            if v != NEG:
+                if best is None or v > best[0]:
+                    best = (v, i, k)
         if best is None:
             return None, None, False
         end_m, end_k, bi = n_main, best[2], best[1]
@@ -426,27 +514,36 @@ def walk(fs: Fat32, f, m_start, n_main, n_sub, main_samples, sub_samples,
         # the end is fixed at i = span. Let the scorer choose how to split them
         # between main and sub, within the feasible range [span-n_sub, n_main].
         bi = span
+        row = end_rows.get(bi)
+        if row is None:
+            return None, None, False
         lo = max(0, bi - n_sub)
         hi = min(n_main, bi)
         best = None  # (score, m)
         for m in range(lo, hi + 1):
-            if dp[bi][m][0] == NEG:
+            v = row[m * W]
+            if v == NEG:
                 continue
-            if best is None or dp[bi][m][0] > best[0]:
-                best = (dp[bi][m][0], m)
+            if best is None or v > best[0]:
+                best = (v, m)
         if best is None:
             return None, None, False
         end_m, end_k = best[1], 0
     path = []
     m, k, i = end_m, end_k, bi
     while i > 0:
-        pm, pk, ch = bk[i][m][k]
-        path.append(ch)
-        m, k = pm, pk
+        move = bk[i - 1][m * W + k]
+        path.append(move)
+        if move == _M:
+            m -= 1
+        elif move == _SKIP:
+            k -= 1
+        elif move != _S:
+            raise AssertionError("walk: broken back-pointer chain")
         i -= 1
     path.reverse()
-    main_c = [region[idx] for idx in range(bi) if path[idx] == "M"]
-    sub_c = [region[idx] for idx in range(bi) if path[idx] == "S"]
+    main_c = [region[idx] for idx in range(bi) if path[idx] == _M]
+    sub_c = [region[idx] for idx in range(bi) if path[idx] == _S]
     return main_c, sub_c, truncated
 
 
@@ -460,15 +557,22 @@ class Recording:
     sub: DirEntry
 
 
+def _prefer(new: DirEntry, old: DirEntry) -> bool:
+    """Two directory generations can list the same start cluster. Prefer a
+    complete long name over an 8.3 fallback; otherwise keep the first seen."""
+    return new.has_lfn and not old.has_lfn
+
+
 def scan_directories(fs: Fat32, f):
-    """Return every Rec* file entry found in the live tree AND in orphaned
-    directory clusters, de-duplicated by start cluster."""
+    """Return every Rec* file entry found in directory clusters anywhere on the
+    card (first clusters, which start with '.'/'..', and continuation clusters),
+    de-duplicated by start cluster."""
     cs = fs.cluster_size
     size = os.path.getsize(fs.image)
     by_start: dict[int, DirEntry] = {}
     # Scan the data region in large blocks (many clusters per read) and test the
-    # first 64 bytes of each cluster for the '.'/'..' directory signature. This
-    # is far faster than one seek+read per cluster across the whole card.
+    # head of each cluster for a directory signature. This is far faster than
+    # one seek+read per cluster across the whole card.
     BLOCK = 64 * 1024 * 1024
     off = fs.data_off
     f.seek(off)
@@ -477,14 +581,19 @@ def scan_directories(fs: Fat32, f):
         if not block:
             break
         for p in range(0, len(block) - cs + 1, cs):
-            if is_dir_cluster(block[p:p + 64]):
+            head = block[p:p + 64]
+            if is_dir_cluster(head) or is_dir_continuation(head):
                 dir_cluster = (off + p - fs.data_off) // cs + 2
                 for e in _parse_dir_bytes(block[p:p + cs]):
                     if e.is_dir or e.start_cluster <= 2 or e.size == 0:
                         continue
-                    if e.name.startswith("Rec"):
+                    if e.start_cluster > fs.last_cluster:
+                        continue
+                    if e.name[:3].lower() == "rec":
                         e.dir_cluster = dir_cluster
-                        by_start.setdefault(e.start_cluster, e)
+                        old = by_start.get(e.start_cluster)
+                        if old is None or _prefer(e, old):
+                            by_start[e.start_cluster] = e
         # advance by whole clusters actually consumed
         consumed = (len(block) // cs) * cs
         if consumed == 0:
@@ -495,28 +604,31 @@ def scan_directories(fs: Fat32, f):
 
 
 def pair_recordings(by_start: dict[int, DirEntry]) -> list[Recording]:
-    """Main and sub are a pair iff sub_start == main_start + 4 (observed invariant)."""
+    """Main and sub are a pair iff sub_start == main_start + 4 (observed invariant).
+    The prefix test ignores case, so an 8.3 fallback name such as RECM02~1.MP4
+    pairs like the long one; a hashed 8.3 name (RE90B5~8.MP4) does not."""
     recs = []
     for c, e in by_start.items():
-        if e.name.startswith("RecM") and (c + 4) in by_start:
+        if e.name[:4].lower() == "recm" and (c + 4) in by_start:
             s = by_start[c + 4]
-            if s.name.startswith("RecS"):
+            if s.name[:4].lower() == "recs":
                 recs.append(Recording(e, s))
     recs.sort(key=lambda r: r.main.start_cluster)
     return recs
 
 
-def live_clusters(fs: Fat32, f, scan_limit=20000):
-    """Scan the start of FAT1 and return (live, successors):
+def live_clusters(fs: Fat32, f):
+    """Read the whole of FAT1 and return (live, successors):
     - live:       clusters whose FAT entry is non-zero (part of a chain)
     - successors: clusters that some other cluster's FAT entry points to (i.e.
                   not a chain head). A head is a live cluster NOT in this set."""
     live, successors = set(), set()
+    n = min(fs.last_cluster + 1, fs.sectors_per_fat * fs.bytes_per_sector // 4)
     f.seek(fs.fat_off)
-    raw = f.read(scan_limit * 4)
-    for c in range(2, len(raw) // 4):
-        v = struct.unpack("<I", raw[c * 4:c * 4 + 4])[0] & 0x0FFFFFFF
-        if v != 0:
+    raw = f.read(n * 4)
+    for c, (v,) in enumerate(struct.iter_unpack("<I", raw[:len(raw) // 4 * 4])):
+        v &= 0x0FFFFFFF
+        if c >= 2 and v != 0:
             live.add(c)
             if 2 <= v < 0x0FFFFFF8:
                 successors.add(v)
@@ -524,16 +636,15 @@ def live_clusters(fs: Fat32, f, scan_limit=20000):
 
 
 def fat_chain(fs: Fat32, f, start: int, max_len: int) -> list[int]:
-    """Follow the FAT1 chain from `start`. Returns [] if the chain is broken or
-    not a valid allocation (so the caller falls back to reconstruction)."""
+    """Follow the FAT1 chain from `start`. Returns [] if the chain is broken,
+    leaves the volume, or is shorter than `max_len` clusters."""
     out, c, seen = [], start, set()
-    while 2 <= c < 0x0FFFFFF8 and c not in seen and len(out) <= max_len + 2:
+    while 2 <= c <= fs.last_cluster and c not in seen and len(out) <= max_len + 2:
         out.append(c)
         seen.add(c)
         f.seek(fs.fat_off + c * 4)
         c = struct.unpack("<I", f.read(4))[0] & 0x0FFFFFFF
-    # a good chain ends on EOF (>=0x0FFFFFF8) at roughly the expected length
-    if c < 0x0FFFFFF8 and len(out) < max_len:
+    if len(out) < max_len:
         return []
     return out
 
@@ -551,22 +662,33 @@ def extract_via_fat(fs: Fat32, f, rec: Recording):
         return None
     mdata = b"".join(_read_cluster(fs, f, c) for c in mc[:nM])[:rec.main.size]
     sdata = b"".join(_read_cluster(fs, f, c) for c in sc[:nS])[:rec.sub.size]
+    if len(mdata) < rec.main.size or len(sdata) < rec.sub.size:
+        return None  # chain runs past the end of a short image
     return mdata, sdata
 
 
+WALK_CELL_LIMIT = 50_000_000  # (n_main+n_sub) * (n_main+1); real 4K clips stay < 10M
+
+
 def recover_one(fs: Fat32, f, rec: Recording, next_start=None):
+    """Returns (mdata, sdata, truncated), or a status string saying why not."""
     cs = fs.cluster_size
     n_main = math.ceil(rec.main.size / cs)
     n_sub = math.ceil(rec.sub.size / cs)
+    # a size from a corrupt directory entry must not drive the DP allocation
+    if (n_main + n_sub > fs.last_cluster - 1
+            or (n_main + n_sub) * (n_main + 1) > WALK_CELL_LIMIT):
+        return "bad_size"
     # moov from the physical prefix clusters (MMMM / SSSS), no FAT needed
     f.seek(fs.cluster_offset(rec.main.start_cluster))
     mpre = f.read(cs * min(4, n_main))
     f.seek(fs.cluster_offset(rec.sub.start_cluster))
     spre = f.read(cs * min(4, n_sub))
-    ms = video_sample_map(mpre)
-    ss = video_sample_map(spre)
-    if not ms or not ss:
-        return None
+    mm = video_sample_map(mpre)
+    sm = video_sample_map(spre)
+    if not mm or not sm:
+        return "no_moov"
+    (mcodec, ms), (scodec, ss) = mm, sm
     # Allow skipping up to `gap` clusters (foreign/zeros/stale interleaved by
     # later formats) between this recording and the next. The DP table is
     # (n_main+n_sub+K) x (n_main+1) x (K+1) cells, so bound K by a cell budget to
@@ -582,9 +704,9 @@ def recover_one(fs: Fat32, f, rec: Recording, next_start=None):
             k_cap //= 2
         max_skip = max(0, min(gap, k_cap))
     mc, sc, truncated = walk(fs, f, rec.main.start_cluster, n_main, n_sub, ms, ss,
-                             rec.main.size, rec.sub.size, max_skip)
+                             rec.main.size, rec.sub.size, max_skip, mcodec, scodec)
     if mc is None:
-        return None
+        return "walk_failed"
     mraw = b"".join(_read_cluster(fs, f, c) for c in mc)
     sraw = b"".join(_read_cluster(fs, f, c) for c in sc)
     mdata = mraw[:rec.main.size]
@@ -599,15 +721,61 @@ def _read_cluster(fs, f, c):
     return f.read(fs.cluster_size)
 
 
+def safe_name(name: str, fallback: str) -> str:
+    """File names come from the (untrusted) image: accept only a plain, printable
+    file name of at most 255 bytes, else use `fallback`."""
+    ok = (name not in ("", ".", "..")
+          and not any(ch in name for ch in "/\\\0")
+          and name.isprintable()
+          and len(name.encode("utf-8", "replace")) <= 255)
+    return name if ok else fallback
+
+
+def _recover_pair(fs, f, r, live, successors, all_starts):
+    """Returns (mdata, sdata, status) or (None, None, status)."""
+    cs = fs.cluster_size
+    region = range(r.main.start_cluster,
+                   r.main.start_cluster + math.ceil(r.main.size / cs) + math.ceil(r.sub.size / cs))
+    if any(c in live for c in region):
+        # A surviving FAT chain covers this region. It is safe to read from
+        # the FAT only when this entry is itself live, not a stale entry
+        # whose start cluster was reused by a newer file. Require:
+        #  (a) the entry's directory cluster is still allocated (live dir), and
+        #  (b) the start cluster is a chain HEAD (no live entry points to it).
+        head = (r.main.start_cluster not in successors
+                and r.sub.start_cluster not in successors)
+        live_dir = r.main.dir_cluster in live
+        fr = extract_via_fat(fs, f, r) if (head and live_dir) else None
+        if fr:
+            return fr[0], fr[1], "live_fat"
+        return None, None, "overwritten"  # start cluster reused by newer data
+    j = bisect.bisect_right(all_starts, r.main.start_cluster)
+    next_start = all_starts[j] if j < len(all_starts) else None
+    res = recover_one(fs, f, r, next_start)
+    if isinstance(res, str):
+        return None, None, res
+    mdata, sdata, truncated = res
+    return mdata, sdata, "truncated_end_of_card" if truncated else "ok"
+
+
+def _non_negative(v: str) -> int:
+    n = int(v)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be >= 0")
+    return n
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="Recover Reolink recordings from a formatted SD-card image.")
+        description="Recover security-camera recordings (RecM/RecS pairs) from an "
+                    "image of a reformatted FAT32 SD card.")
     ap.add_argument("image", help="raw image of the SD card (make it with dd; never use the live device)")
     ap.add_argument("-o", "--out", default="recovered", help="output directory (default: ./recovered)")
     ap.add_argument("--list", action="store_true", help="only list recordings found, don't extract")
     ap.add_argument("--newest-first", action="store_true",
                     help="extract highest start cluster first (end-of-card data, best survival)")
-    ap.add_argument("--limit", type=int, default=0, help="stop after N recordings (0 = all)")
+    ap.add_argument("--limit", type=_non_negative, default=0,
+                    help="stop after N recordings (0 = all)")
     args = ap.parse_args()
 
     fs = find_fat32(args.image)
@@ -619,82 +787,62 @@ def main():
         live, successors = live_clusters(fs, f)
         print(f"found {len(recs)} recording pairs "
               f"({len(by_start)} Rec* entries total)", file=sys.stderr)
+        # each main start -> the next recording's start (skip budget). Built from
+        # ALL pairs so --limit / --newest-first don't change any recording's result.
+        all_starts = sorted(r.main.start_cluster for r in recs)
 
         if args.newest_first:
             recs.sort(key=lambda r: r.main.start_cluster, reverse=True)
         if args.limit:
             recs = recs[:args.limit]
 
+        def names(r):
+            c = r.main.start_cluster
+            return (safe_name(r.main.name, f"RecM_cluster{c}.mp4"),
+                    safe_name(r.sub.name, f"RecS_cluster{c}.mp4"))
+
         if args.list:
             for r in recs:
-                print(f"{r.main.name}\t{r.main.size}\tcluster {r.main.start_cluster}")
+                print(f"{names(r)[0]}\t{r.main.size}\tcluster {r.main.start_cluster}")
             return
 
         os.makedirs(args.out, exist_ok=True)
         os.makedirs(os.path.join(args.out, "sub"), exist_ok=True)
-        cs = fs.cluster_size
-        # map each main start to the next recording's start (for skip budget)
-        all_starts = sorted(r.main.start_cluster for r in recs)
-        import bisect as _bis
-        man = open(os.path.join(args.out, "_manifest.tsv"), "w")
-        man.write("main\tsub\tstart_cluster\ttime\tstatus\n")
-        ok = skipped = trunc = live_n = 0
-        for i, r in enumerate(recs):
-            region = range(r.main.start_cluster,
-                           r.main.start_cluster + math.ceil(r.main.size/cs) + math.ceil(r.sub.size/cs))
-            truncated = False
-            status = "ok"
-            if any(c in live for c in region):
-                # A surviving FAT chain covers this region. It is safe to read from
-                # the FAT only when this entry is itself live, not a stale entry
-                # whose start cluster was reused by a newer file. Require:
-                #  (a) the entry's directory cluster is still allocated (live dir), and
-                #  (b) the start cluster is a chain HEAD (no live entry points to it).
-                head = (r.main.start_cluster not in successors
-                        and r.sub.start_cluster not in successors)
-                live_dir = r.main.dir_cluster in live
-                fr = extract_via_fat(fs, f, r) if (head and live_dir) else None
-                if fr:
-                    mdata, sdata = fr
-                    status = "live_fat"
-                    live_n += 1
-                else:
-                    # genuine overwrite (start cluster reused by newer data)
-                    skipped += 1
-                    continue
-            else:
-                j = _bis.bisect_right(all_starts, r.main.start_cluster)
-                next_start = all_starts[j] if j < len(all_starts) else None
-                res = recover_one(fs, f, r, next_start)
-                if not res:
-                    skipped += 1
-                    continue
-                mdata, sdata, truncated = res
-            mp = os.path.join(args.out, r.main.name)
-            sp = os.path.join(args.out, "sub", r.sub.name)
-            with open(mp, "wb") as o:
-                o.write(mdata)
-            with open(sp, "wb") as o:
-                o.write(sdata)
-            for p in (mp, sp):
+        counts: dict[str, int] = {}
+        written: set[str] = set()
+        with open(os.path.join(args.out, "_manifest.tsv"), "w",
+                  encoding="utf-8", newline="") as man:
+            man.write("main\tsub\tstart_cluster\ttime\tstatus\n")
+            for i, r in enumerate(recs):
+                mname, sname = names(r)
+                if mname in written:  # same name from two directory generations
+                    stem, ext = os.path.splitext(mname)
+                    mname = f"{stem}_cluster{r.main.start_cluster}{ext}"
+                    stem, ext = os.path.splitext(sname)
+                    sname = f"{stem}_cluster{r.main.start_cluster}{ext}"
                 try:
-                    os.utime(p, (r.main.mtime_utc, r.main.mtime_utc))
-                except Exception:
-                    pass
-            ok += 1
-            if truncated:
-                trunc += 1
-                status = "truncated_end_of_card"
-            man.write(f"{r.main.name}\t{r.sub.name}\t{r.main.start_cluster}\t"
-                      f"{r.main.mtime_utc}\t{status}\n")
-            if i % 200 == 0:
-                print(f"[{i}/{len(recs)}] recovered={ok} live_fat={live_n} "
-                      f"truncated={trunc} skipped={skipped}", file=sys.stderr)
-        man.close()
-        print(f"\nDone: recovered {ok} pairs "
-              f"({live_n} read from surviving FAT, {trunc} truncated at card end), "
-              f"skipped {skipped} (genuine overwrites). Output in {args.out}/",
-              file=sys.stderr)
+                    mdata, sdata, status = _recover_pair(fs, f, r, live, successors, all_starts)
+                    if mdata is not None:
+                        for path, data, t in ((os.path.join(args.out, mname), mdata, r.main.mtime_utc),
+                                              (os.path.join(args.out, "sub", sname), sdata, r.sub.mtime_utc)):
+                            with open(path, "wb") as o:
+                                o.write(data)
+                            try:
+                                os.utime(path, (t, t))
+                            except OSError:
+                                pass
+                        written.add(mname)
+                except Exception as e:  # one bad recording must not end the run
+                    status = f"error:{type(e).__name__}"
+                    print(f"{mname}: {status}: {e}", file=sys.stderr)
+                counts[status] = counts.get(status, 0) + 1
+                man.write(f"{mname}\t{sname}\t{r.main.start_cluster}\t"
+                          f"{r.main.mtime_utc}\t{status}\n")
+                if i % 200 == 0:
+                    print(f"[{i}/{len(recs)}] {counts}", file=sys.stderr)
+        got = counts.get("ok", 0) + counts.get("live_fat", 0) + counts.get("truncated_end_of_card", 0)
+        print(f"\nDone: recovered {got} of {len(recs)} pairs. By status: {counts}. "
+              f"Output in {args.out}/ (see _manifest.tsv)", file=sys.stderr)
 
 
 if __name__ == "__main__":
