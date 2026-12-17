@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-reolink-recover — recover Reolink camera recordings from a formatted SD card.
+cam-sd-recover — recover security-camera recordings from a formatted FAT32 SD card.
 
-Reolink cameras (and other chipsets that write the same way) store each event as
-a PAIR of MP4 files on a FAT32 card:
+Built and verified on Reolink, which (like other cameras that write the same way)
+stores each event as a PAIR of MP4 files on a FAT32 card:
 
     RecM..._<date>_<start>_<end>_...mp4   main stream   (HEVC, full resolution)
     RecS..._<date>_<start>_<end>_...mp4   sub  stream   (H.264, low resolution)

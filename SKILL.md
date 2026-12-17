@@ -1,5 +1,5 @@
 ---
-name: reolink-recover
+name: cam-sd-recover
 description: >-
   Use when recovering Reolink (or similar RecM/RecS dual-stream) camera
   recordings from a FAT32 SD card that was reformatted — including a format done
@@ -10,7 +10,7 @@ description: >-
   single-stream cameras.
 ---
 
-# reolink-recover — Reassemble interleaved Reolink recordings without a FAT
+# cam-sd-recover — Reassemble interleaved camera recordings without a FAT
 
 ## When this applies
 
@@ -35,10 +35,10 @@ chain is gone, so the chain must be **reconstructed from the video structure**.
    - Tell the user to stop using the card immediately; loop recording overwrites
      oldest-first, so end-of-card data survives longest.
 
-2. **List recoverable recordings:** `python3 reolink_recover.py card.img --list`
+2. **List recoverable recordings:** `python3 cam_sd_recover.py card.img --list`
 
 3. **Recover** (end-of-card first = best survival):
-   `python3 reolink_recover.py card.img --out recovered --newest-first`
+   `python3 cam_sd_recover.py card.img --out recovered --newest-first`
    Main files land in `recovered/`, sub-streams in `recovered/sub/`, with correct
    local-time file timestamps.
 

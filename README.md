@@ -1,14 +1,16 @@
-# reolink-recover
+# cam-sd-recover
 
-Recover Reolink camera recordings from an SD card that was **reformatted** — even
-by the camera itself — when a normal file-carver only gives you corrupt files.
+Recover security-camera recordings from a FAT32 SD card that was **reformatted** —
+even by the camera itself — when a normal file-carver only gives you corrupt files.
+Built and verified on **Reolink**, which records each event as an interleaved
+main + sub MP4 pair.
 
 [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-buycoffee.to-orange.svg)](https://buycoffee.to/kcem)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## Why a normal recovery tool fails here
 
-Reolink cameras record every event as a **pair** of MP4 files:
+Many cameras record every event as a **pair** of MP4 files. On Reolink:
 
 | file | stream | codec | typical |
 | --- | --- | --- | --- |
@@ -20,8 +22,9 @@ the card. A generic carver (PhotoRec, etc.) assumes each file is contiguous, so 
 glues clusters of the *other* stream into the middle of each file. The result has a
 valid MP4 header and then decodes for about one second before falling apart.
 
-When the card is reformatted, the camera marks the partition type `0x83` ("Linux"),
-so your computer reports the card as **unreadable** — but the data is still there.
+When the card is reformatted, the camera often marks the partition type `0x83`
+("Linux"), so your computer reports the card as **unreadable** — but the data is
+still there.
 
 ## What this tool does
 
@@ -70,13 +73,13 @@ and overwrites oldest-first, so end-of-card data survives longest.
 **2. List what's recoverable:**
 
 ```sh
-python3 reolink_recover.py card.img --list
+python3 cam_sd_recover.py card.img --list
 ```
 
 **3. Recover everything** (end-of-card recordings first — best survival):
 
 ```sh
-python3 reolink_recover.py card.img --out recovered --newest-first
+python3 cam_sd_recover.py card.img --out recovered --newest-first
 ```
 
 Main files land in `recovered/`, sub-streams in `recovered/sub/`.
@@ -94,6 +97,33 @@ Main files land in `recovered/`, sub-streams in `recovered/sub/`.
 
 Python 3.13+ and nothing else — pure standard library. To *play* the HEVC results,
 use VLC, or any modern player; to validate in bulk, `ffmpeg`.
+
+## Will it work on my card?
+
+The tool has two independent halves:
+
+- **FAT32 recovery (generic).** Reading the FAT32 geometry from the image, finding
+  surviving directory clusters after a format, reading files whose FAT chain is
+  intact (`live_fat`), and restoring timestamps — none of this is camera-specific.
+  On any FAT32 card this part recovers the file list and every file whose chain
+  survived.
+- **Chain reconstruction when the FAT is gone (Reolink-specific).** The core trick
+  — rebuilding a lost cluster chain from the video itself — relies on the Reolink
+  layout: a `RecM`/`RecS` pair (`sub_start == main_start + 4`), the two streams
+  interleaved in one region, and HEVC/H.264 NAL headers validated against the
+  `moov` sample map.
+
+So:
+
+| Your situation | Works? |
+| --- | --- |
+| Any FAT32 card, FAT still intact | **Yes** — files read straight from the FAT |
+| Reolink `RecM`/`RecS`, FAT wiped by a format | **Yes** — tested (this is what it's for) |
+| Another dual-stream camera with the same MP4 pairing | Likely, with tweaks — **untested** |
+| Single-stream camera, non-MP4 container, or exFAT | **No**, not without changes |
+
+If you have a different dual-stream layout, the pairing rule and the NAL
+validation are the two places to adapt — open an issue with a sample.
 
 ## Limitations
 
