@@ -110,14 +110,11 @@ def find_fat32(image: str) -> Fat32:
     bare 'superfloppy' boot sector at offset 0, then scan the first few MiB."""
     with open(image, "rb") as f:
         head = f.read(8 * 1024 * 1024)
-        # 0) superfloppy: a boot sector at offset 0 has no partition table, so
-        #    its boot code must not be read as one
-        cand = parse_bpb(image, 0, head[:90])
-        if cand:
-            return cand
-
         # 1) MBR partition entries (offsets 446, 462, 478, 494), LBA start * 512.
         #    Read the boot sector from the file: a partition may start past `head`.
+        #    An entry counts only if it points at a valid FAT32 boot sector, so a
+        #    superfloppy's boot code read as a table is very unlikely to match,
+        #    and a real partition wins over a stale boot sector left at offset 0.
         if head[510:512] == b"\x55\xAA":
             for i in range(4):
                 ent = head[446 + i * 16: 446 + i * 16 + 16]
@@ -128,10 +125,11 @@ def find_fat32(image: str) -> Fat32:
                 cand = parse_bpb(image, lba * 512, f.read(90))
                 if cand:
                     return cand
-    # 2) brute scan on sector boundaries in the first 8 MiB. If the primary boot
-    #    sector is damaged this can find the backup copy (usually 6 sectors in),
-    #    which would shift every offset; that case is not detected.
-    for off in range(512, len(head), 512):
+    # 2) superfloppy boot sector at offset 0, then a brute scan on sector
+    #    boundaries in the first 8 MiB. If the primary boot sector is damaged
+    #    the scan can find the backup copy (usually 6 sectors in), which would
+    #    shift every offset; that case is not detected.
+    for off in range(0, len(head), 512):
         cand = parse_bpb(image, off, head[off:off + 90])
         if cand:
             return cand
@@ -866,7 +864,10 @@ def main():
                             for path, data, t in outs:
                                 with open(path + ".part", "wb") as o:
                                     o.write(data)
-                                os.utime(path + ".part", (t, t))
+                                try:
+                                    os.utime(path + ".part", (t, t))
+                                except OSError:
+                                    pass  # a missing timestamp is not worth losing the file
                         except BaseException:
                             for path, _, _ in outs:
                                 if os.path.exists(path + ".part"):
