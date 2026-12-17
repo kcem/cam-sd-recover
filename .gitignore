@@ -1,0 +1,16 @@
+# Never commit card images or recovered data — private user data.
+*.img
+*.img.*
+sdcard.img
+recovered/
+recovered_old/
+fat_clean/
+*.mp4
+*.tsv
+*.pkl
+*.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
