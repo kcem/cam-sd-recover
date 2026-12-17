@@ -110,6 +110,11 @@ def find_fat32(image: str) -> Fat32:
     bare 'superfloppy' boot sector at offset 0, then scan the first few MiB."""
     with open(image, "rb") as f:
         head = f.read(8 * 1024 * 1024)
+        # 0) superfloppy: a boot sector at offset 0 has no partition table, so
+        #    its boot code must not be read as one
+        cand = parse_bpb(image, 0, head[:90])
+        if cand:
+            return cand
 
         # 1) MBR partition entries (offsets 446, 462, 478, 494), LBA start * 512.
         #    Read the boot sector from the file: a partition may start past `head`.
@@ -123,9 +128,10 @@ def find_fat32(image: str) -> Fat32:
                 cand = parse_bpb(image, lba * 512, f.read(90))
                 if cand:
                     return cand
-    # 2) superfloppy / explicit boot sector at 0, then
-    # 3) brute scan on sector boundaries in the first 8 MiB
-    for off in range(0, len(head), 512):
+    # 2) brute scan on sector boundaries in the first 8 MiB. If the primary boot
+    #    sector is damaged this can find the backup copy (usually 6 sectors in),
+    #    which would shift every offset; that case is not detected.
+    for off in range(512, len(head), 512):
         cand = parse_bpb(image, off, head[off:off + 90])
         if cand:
             return cand
@@ -216,14 +222,39 @@ def is_dir_cluster(buf: bytes) -> bool:
             buf[32:43] == b"..         " and buf[43] == 0x10)
 
 
-def is_dir_continuation(buf: bytes) -> bool:
-    """A directory's LATER cluster has no '.'/'..'; with long names it begins
-    with a well-formed long-name entry (attr 0x0F, type 0, cluster field 0)."""
-    if len(buf) < 32:
-        return False
-    seq = buf[0]
-    return (buf[11] == 0x0F and buf[12] == 0 and buf[26:28] == b"\0\0"
+_BAD_83 = frozenset(b'"*+,./:;<=>?[\\]|') | frozenset(range(0x61, 0x7B))
+
+
+def _is_lfn_entry(e) -> bool:
+    seq = e[0]
+    return (e[11] == 0x0F and e[12] == 0 and e[26:28] == b"\0\0"
             and 1 <= (seq & 0x1F) <= 20 and not (seq & 0xA0))
+
+
+def _is_short_entry(e, last_cluster: int) -> bool:
+    """Structural check of an 8.3 entry: printable upper-case name, no volume
+    label or reserved attribute bits, only case flags in byte 12, and a start
+    cluster inside the volume."""
+    attr = e[11]
+    if attr & 0xC8 or e[12] & 0xE7 or e[0] == 0x20:
+        return False
+    if any(b < 0x20 or b in _BAD_83 for b in e[0:11]):
+        return False
+    clus = (e[20] | e[21] << 8) << 16 | e[26] | e[27] << 8
+    return clus <= last_cluster
+
+
+def is_dir_continuation(buf, last_cluster: int) -> bool:
+    """A directory's LATER cluster has no '.'/'..'. After any deleted (0xE5)
+    slots it begins with a well-formed long-name entry or 8.3 entry; a long
+    name can be cut at the cluster boundary, so either may come first."""
+    i = 0
+    while i + 32 <= len(buf) and buf[i] == 0xE5:
+        i += 32
+    if i + 32 > len(buf):
+        return False
+    e = buf[i:i + 32]
+    return _is_lfn_entry(e) or _is_short_entry(e, last_cluster)
 
 
 # -----------------------------------------------------------------------------
@@ -409,8 +440,9 @@ def walk(fs: Fat32, f, m_start, n_main, n_sub, main_samples, sub_samples,
     Returns (main_clusters, sub_clusters, truncated), or (None, None, False).
 
     Memory: only two score rows are kept; back-pointers are one byte per state
-    (the predecessor follows from the move), so a 3-minute 4K pair costs
-    megabytes, not gigabytes."""
+    (the predecessor follows from the move), so the DP state of a 3-minute 4K
+    pair takes megabytes, not gigabytes. The region's clusters themselves are
+    still held in memory (span x cluster size)."""
     cs = fs.cluster_size
     need = n_main + n_sub
     span = need + max_skip
@@ -580,9 +612,10 @@ def scan_directories(fs: Fat32, f):
         block = f.read(BLOCK)
         if not block:
             break
+        view = memoryview(block)  # zero-copy cluster slices
         for p in range(0, len(block) - cs + 1, cs):
-            head = block[p:p + 64]
-            if is_dir_cluster(head) or is_dir_continuation(head):
+            if (is_dir_cluster(block[p:p + 64])
+                    or is_dir_continuation(view[p:p + cs], fs.last_cluster)):
                 dir_cluster = (off + p - fs.data_off) // cs + 2
                 for e in _parse_dir_bytes(block[p:p + cs]):
                     if e.is_dir or e.start_cluster <= 2 or e.size == 0:
@@ -690,9 +723,10 @@ def recover_one(fs: Fat32, f, rec: Recording, next_start=None):
         return "no_moov"
     (mcodec, ms), (scodec, ss) = mm, sm
     # Allow skipping up to `gap` clusters (foreign/zeros/stale interleaved by
-    # later formats) between this recording and the next. The DP table is
-    # (n_main+n_sub+K) x (n_main+1) x (K+1) cells, so bound K by a cell budget to
-    # cap memory on long recordings (a 3-minute 4K clip has n_main ~2300).
+    # later formats) between this recording and the next. The DP visits about
+    # (n_main+n_sub+K) x (n_main+1) x (K+1) states, so bound K by a state budget
+    # to cap run time on long recordings (a 3-minute 4K clip has n_main ~2300).
+    # Memory is bounded separately by WALK_CELL_LIMIT above.
     max_skip = 0
     if next_start is not None and next_start > rec.main.start_cluster:
         gap = next_start - rec.main.start_cluster - (n_main + n_sub)
@@ -723,11 +757,11 @@ def _read_cluster(fs, f, c):
 
 def safe_name(name: str, fallback: str) -> str:
     """File names come from the (untrusted) image: accept only a plain, printable
-    file name of at most 255 bytes, else use `fallback`."""
+    file name of at most 250 bytes, else use `fallback`."""
     ok = (name not in ("", ".", "..")
           and not any(ch in name for ch in "/\\\0")
           and name.isprintable()
-          and len(name.encode("utf-8", "replace")) <= 255)
+          and len(name.encode("utf-8", "replace")) <= 250)  # room for ".part"
     return name if ok else fallback
 
 
@@ -816,21 +850,30 @@ def main():
             for i, r in enumerate(recs):
                 mname, sname = names(r)
                 if mname in written:  # same name from two directory generations
+                    c = r.main.start_cluster
                     stem, ext = os.path.splitext(mname)
-                    mname = f"{stem}_cluster{r.main.start_cluster}{ext}"
+                    mname = safe_name(f"{stem}_cluster{c}{ext}", f"RecM_cluster{c}.mp4")
                     stem, ext = os.path.splitext(sname)
-                    sname = f"{stem}_cluster{r.main.start_cluster}{ext}"
+                    sname = safe_name(f"{stem}_cluster{c}{ext}", f"RecS_cluster{c}.mp4")
                 try:
                     mdata, sdata, status = _recover_pair(fs, f, r, live, successors, all_starts)
                     if mdata is not None:
-                        for path, data, t in ((os.path.join(args.out, mname), mdata, r.main.mtime_utc),
-                                              (os.path.join(args.out, "sub", sname), sdata, r.sub.mtime_utc)):
-                            with open(path, "wb") as o:
-                                o.write(data)
-                            try:
-                                os.utime(path, (t, t))
-                            except OSError:
-                                pass
+                        # write both under temporary names, then rename, so a
+                        # failure never leaves half a pair behind
+                        outs = ((os.path.join(args.out, mname), mdata, r.main.mtime_utc),
+                                (os.path.join(args.out, "sub", sname), sdata, r.sub.mtime_utc))
+                        try:
+                            for path, data, t in outs:
+                                with open(path + ".part", "wb") as o:
+                                    o.write(data)
+                                os.utime(path + ".part", (t, t))
+                        except BaseException:
+                            for path, _, _ in outs:
+                                if os.path.exists(path + ".part"):
+                                    os.remove(path + ".part")
+                            raise
+                        for path, _, _ in outs:
+                            os.replace(path + ".part", path)
                         written.add(mname)
                 except Exception as e:  # one bad recording must not end the run
                     status = f"error:{type(e).__name__}"

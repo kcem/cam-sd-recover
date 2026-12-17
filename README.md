@@ -61,7 +61,7 @@ still there.
    | `error:<type>` | not written: unexpected error; the run carries on |
 
    Names from the card are untrusted. A name that is not a plain file name
-   (path separators, control characters, too long) is replaced by
+   (path separators, control characters, over 250 bytes) is replaced by
    `RecM_cluster<N>.mp4`.
 
 It is **read-only** with respect to the card. You always work on a `dd` image.
@@ -100,7 +100,8 @@ python3 cam_sd_recover.py card.img --list
 python3 cam_sd_recover.py card.img --out recovered --newest-first
 ```
 
-Main files land in `recovered/`, sub-streams in `recovered/sub/`.
+Main files land in `recovered/`, sub-streams in `recovered/sub/`. Running again
+into the same directory replaces the earlier files and `_manifest.tsv`.
 
 **4. Check the results.** A good file decodes with no output:
 
@@ -176,7 +177,9 @@ cluster makes every sample start with a valid NAL length + header for its codec.
 A dynamic-programming pass over states `(cluster_index, main_count, skips_used)`
 finds the assignment that validates the most samples, with a slack-zero tie-break
 for the final cluster of each file. It keeps only two score rows and one byte of
-back-pointer per state, so even a long 4K recording needs megabytes of memory.
+back-pointer per state, so the DP state of even a long 4K recording takes
+megabytes. The recording's own clusters are held in memory while it is rebuilt
+(hundreds of MB for a long 4K pair).
 
 ## License
 

@@ -86,11 +86,17 @@ class DirectoryParsing(unittest.TestCase):
         tail = lfn_entries(NAME, SHORT)[32:]
         [e] = R._parse_dir_bytes(tail + short_entry(SHORT))
         self.assertEqual(e.name, "RECM02~1.MP4")
-        self.assertTrue(R.is_dir_continuation(tail))
+        self.assertTrue(R.is_dir_continuation(tail, 1000))
+
+    def test_continuation_starting_with_8_3_or_deleted_entries_is_found(self):
+        entry = lfn_entries(NAME, SHORT) + short_entry(SHORT)
+        self.assertTrue(R.is_dir_continuation(short_entry(SHORT) + entry, 1000))
+        self.assertTrue(R.is_dir_continuation(b"\xe5" + b"\0" * 31 + entry, 1000))
 
     def test_ordinary_data_is_not_a_directory_continuation(self):
-        self.assertFalse(R.is_dir_continuation(moov()))
-        self.assertFalse(R.is_dir_continuation(b"\0" * 64))
+        self.assertFalse(R.is_dir_continuation(moov(), 1000))
+        self.assertFalse(R.is_dir_continuation(b"\0" * 64, 1000))
+        self.assertFalse(R.is_dir_continuation(b"\xe5" * 64, 1000))
 
 
 class OutputNames(unittest.TestCase):
