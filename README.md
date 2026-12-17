@@ -32,7 +32,11 @@ still there.
 2. **Finds surviving directory clusters** scattered across the card. A format wipes
    the main FAT and the root directory, but the per-day sub-directories usually
    survive — giving back every recording's **name, timestamp, exact size and start
-   cluster**.
+   cluster**. A busy day's directory spans more than one cluster; the later
+   clusters are found too. A long file name cut at a cluster boundary fails its
+   checksum, so it is never used half-read. That entry then has only its 8.3
+   name, which is usually a hash such as `RE90B5~8.MP4`, so it is skipped
+   rather than paired under a guessed name.
 3. **Reconstructs each file's cluster chain without the FAT**, using a Viterbi/DP
    walk that assigns each physical cluster to the main or sub stream by validating
    it against that stream's own sample map (from the intact `moov` atom in the file
@@ -43,8 +47,22 @@ still there.
    newest recordings still have a valid chain and come back byte-perfect.
 5. Writes clean, named files and sets each file's modification time from the FAT
    directory entry (stored UTC). Sub-streams go in `sub/`. A `_manifest.tsv`
-   records every recovered pair and its status (`ok`, `live_fat`,
-   `truncated_end_of_card`).
+   lists every pair found and its status:
+
+   | status | meaning |
+   | --- | --- |
+   | `ok` | chain reconstructed and written |
+   | `live_fat` | read straight from a surviving FAT chain |
+   | `truncated_end_of_card` | written, but the tail ran off the end of the card |
+   | `overwritten` | not written: newer data reused the region |
+   | `no_moov` | not written: the file head holding the sample tables is unreadable |
+   | `walk_failed` | not written: no consistent chain found |
+   | `bad_size` | not written: the directory entry's size is impossible |
+   | `error:<type>` | not written: unexpected error; the run carries on |
+
+   Names from the card are untrusted. A name that is not a plain file name
+   (path separators, control characters, over 250 bytes) is replaced by
+   `RecM_cluster<N>.mp4`.
 
 It is **read-only** with respect to the card. You always work on a `dd` image.
 
@@ -52,9 +70,9 @@ It is **read-only** with respect to the card. You always work on a `dd` image.
 > Where the live FAT still existed, the walker reconstructed **106 / 106** known
 > chains byte-for-byte *without reading the FAT*. Across all **2835** recovered
 > recordings, **2780 main (HEVC) files decode with zero errors (98.1%)** and
-> **2809 sub (H.264) files (99.1%)**; the 55 remaining main files are listed in
-> the manifest for spot-checking. Seven recordings whose data had been physically
-> overwritten after the format could not be recovered.
+> **2809 sub (H.264) files (99.1%)**; the other 55 main files decode with errors
+> (find them with the `ffmpeg` check below). Seven recordings whose data had been
+> physically overwritten after the format could not be recovered.
 
 ## Usage
 
@@ -82,7 +100,14 @@ python3 cam_sd_recover.py card.img --list
 python3 cam_sd_recover.py card.img --out recovered --newest-first
 ```
 
-Main files land in `recovered/`, sub-streams in `recovered/sub/`.
+Main files land in `recovered/`, sub-streams in `recovered/sub/`. Running again
+into the same directory replaces the earlier files and `_manifest.tsv`.
+
+**4. Check the results.** A good file decodes with no output:
+
+```sh
+ffmpeg -v error -i recovered/RecM...mp4 -f null -
+```
 
 ### Options
 
@@ -98,27 +123,31 @@ Main files land in `recovered/`, sub-streams in `recovered/sub/`.
 Python 3.13+ and nothing else — pure standard library. To *play* the HEVC results,
 use VLC, or any modern player; to validate in bulk, `ffmpeg`.
 
+Tests use synthetic bytes, no card image: `python3 -m unittest test_cam_sd_recover`.
+
 ## Will it work on my card?
 
 The tool has two independent halves:
 
-- **FAT32 recovery (generic).** Reading the FAT32 geometry from the image, finding
-  surviving directory clusters after a format, reading files whose FAT chain is
-  intact (`live_fat`), and restoring timestamps — none of this is camera-specific.
-  On any FAT32 card this part recovers the file list and every file whose chain
-  survived.
+- **FAT32 recovery (generic code, used for `Rec*` pairs).** Reading the FAT32
+  geometry from the image, finding surviving directory clusters after a format,
+  reading files whose FAT chain is intact (`live_fat`), and restoring timestamps
+  are not camera-specific code. The tool still only extracts files it can pair as
+  `RecM`/`RecS`; other files on the card are not written.
 - **Chain reconstruction when the FAT is gone (Reolink-specific).** The core trick
   — rebuilding a lost cluster chain from the video itself — relies on the Reolink
   layout: a `RecM`/`RecS` pair (`sub_start == main_start + 4`), the two streams
-  interleaved in one region, and HEVC/H.264 NAL headers validated against the
-  `moov` sample map.
+  interleaved in one region, and NAL headers validated against the `moov` sample
+  map. The codec of each stream (HEVC or H.264) is read from the file, so a
+  camera that records its main stream in H.264 is handled too.
 
 So:
 
 | Your situation | Works? |
 | --- | --- |
-| Any FAT32 card, FAT still intact | **Yes** — files read straight from the FAT |
+| Any FAT32 card, file system still intact | Use your OS or any FAT tool; this tool is not needed |
 | Reolink `RecM`/`RecS`, FAT wiped by a format | **Yes** — tested (this is what it's for) |
+| Reolink `RecM`/`RecS`, some FAT chains survived | **Yes** — those are read from the FAT (`live_fat`) |
 | Another dual-stream camera with the same MP4 pairing | Likely, with tweaks — **untested** |
 | Single-stream camera, non-MP4 container, or exFAT | **No**, not without changes |
 
@@ -145,9 +174,12 @@ A recording's region starts `MMMM SSSS` (four main clusters, four sub), then the
 two streams interleave. For each candidate cluster the walker computes, from the
 `moov` sample tables, where each video sample should begin; a correctly placed
 cluster makes every sample start with a valid NAL length + header for its codec.
-A dynamic-programming pass over states `(cluster_index, main_count)` finds the
-assignment that validates the most samples, with a slack-zero tie-break for the
-final cluster of each file.
+A dynamic-programming pass over states `(cluster_index, main_count, skips_used)`
+finds the assignment that validates the most samples, with a slack-zero tie-break
+for the final cluster of each file. It keeps only two score rows and one byte of
+back-pointer per state, so the DP state of even a long 4K recording takes
+megabytes. The recording's own clusters are held in memory while it is rebuilt
+(hundreds of MB for a long 4K pair).
 
 ## License
 
